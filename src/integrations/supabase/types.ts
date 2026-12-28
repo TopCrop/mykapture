@@ -588,6 +588,7 @@ export type Database = {
         }
         Returns: Json
       }
+      create_company: { Args: { _name: string }; Returns: Json }
       get_all_org_stats: {
         Args: Record<PropertyKey, never>
         Returns: {
@@ -606,6 +607,10 @@ export type Database = {
         }[]
       }
       get_user_org_id: { Args: { _user_id: string }; Returns: string }
+      hand_over_work: {
+        Args: { _asked_by: string; _from: string }
+        Returns: Json
+      }
       has_role: {
         Args: {
           _role: Database["public"]["Enums"]["app_role"]

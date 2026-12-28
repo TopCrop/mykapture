@@ -8,6 +8,13 @@
       "when": 1798462371422,
       "tag": "0000_close_access_gaps",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798467938790,
+      "tag": "0001_company_sign_up_and_keep_leads",
+      "breakpoints": true
     }
   ]
 }

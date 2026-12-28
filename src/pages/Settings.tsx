@@ -130,7 +130,7 @@ const SettingsPage = () => {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete User</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to permanently delete <strong>{deleteTarget?.name}</strong>? This will remove their account, profile, roles, and org membership. This action cannot be undone.
+              Are you sure you want to permanently delete <strong>{deleteTarget?.name}</strong>? This will remove their account, profile, roles, and org membership. Their leads and follow-ups are kept and move to an admin. This action cannot be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -148,7 +148,7 @@ const SettingsPage = () => {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {selectedUsers.size} User{selectedUsers.size > 1 ? "s" : ""}</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to permanently delete the following users? This action cannot be undone.
+              Are you sure you want to permanently delete the following users? Their leads and follow-ups are kept and move to an admin. This action cannot be undone.
               <ul className="mt-2 list-disc list-inside text-sm">
                 {selectedNames.map((name, i) => (
                   <li key={i}>{name}</li>

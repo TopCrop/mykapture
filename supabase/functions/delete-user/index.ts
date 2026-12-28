@@ -63,28 +63,17 @@ Deno.serve(async (req) => {
       }
     }
 
-    // Delete related data - handle follow_up_bookings and leads first (no cascade)
-    console.log("Deleting follow_up_bookings for user:", user_id);
-    const { error: fubErr } = await adminClient.from("follow_up_bookings").delete().eq("booked_by", user_id);
-    if (fubErr) console.error("follow_up_bookings delete error:", fubErr);
+    // Hand the person's leads, follow-ups and events to a colleague first. If that fails, nothing is deleted.
+    const { data: handedOver, error: handOverError } = await adminClient.rpc("hand_over_work", {
+      _from: user_id,
+      _asked_by: caller.id,
+    });
+    if (handOverError) {
+      console.error("hand_over_work error:", handOverError);
+      return new Response(JSON.stringify({ error: "Their leads could not be handed over, so nobody was deleted. Please try again." }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
 
-    console.log("Deleting leads for user:", user_id);
-    const { error: leadsErr } = await adminClient.from("leads").delete().eq("captured_by", user_id);
-    if (leadsErr) console.error("leads delete error:", leadsErr);
-
-    console.log("Deleting user_roles for user:", user_id);
-    const { error: rolesErr } = await adminClient.from("user_roles").delete().eq("user_id", user_id);
-    if (rolesErr) console.error("user_roles delete error:", rolesErr);
-
-    console.log("Deleting org_members for user:", user_id);
-    const { error: orgErr } = await adminClient.from("org_members").delete().eq("user_id", user_id);
-    if (orgErr) console.error("org_members delete error:", orgErr);
-
-    console.log("Deleting profiles for user:", user_id);
-    const { error: profErr } = await adminClient.from("profiles").delete().eq("user_id", user_id);
-    if (profErr) console.error("profiles delete error:", profErr);
-
-    // Delete from auth
+    // Their profile, role, membership and notifications go with the account.
     console.log("Deleting auth user:", user_id);
     const { error: deleteError } = await adminClient.auth.admin.deleteUser(user_id);
     if (deleteError) {
@@ -93,7 +82,7 @@ Deno.serve(async (req) => {
     }
 
     console.log("User deleted successfully:", user_id);
-    return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    return new Response(JSON.stringify({ success: true, leads_kept: handedOver?.leads ?? 0 }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
   } catch (err) {
     console.error("Caught error:", err);
     return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });

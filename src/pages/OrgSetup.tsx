@@ -97,45 +97,29 @@ const OrgSetupPage = () => {
     if (!user || !orgName.trim() || !domain.trim()) return;
     setCreating(true);
     try {
-      // Create organization (starts as 'pending')
-      const { data: org, error: orgError } = await supabase
-        .from("organizations")
-        .insert({ name: orgName.trim(), domain: domain.trim().toLowerCase() })
-        .select()
-        .single();
-      if (orgError) throw orgError;
-
-      // Create membership
-      const { error: memError } = await supabase
-        .from("org_members")
-        .insert({ org_id: org.id, user_id: user.id });
-      if (memError) throw memError;
-
-      // Update profile with org_id
-      await supabase
-        .from("profiles")
-        .update({ org_id: org.id })
-        .eq("user_id", user.id);
+      // The server takes the domain from the confirmed email address and adds this person.
+      const { data, error } = await (supabase as any).rpc("create_company", { _name: orgName.trim() });
+      if (error) throw error;
 
       // Notify super admin (fire-and-forget)
-      supabase.functions.invoke("notify-new-org", {
-        body: {
-          org_name: orgName.trim(),
-          domain: domain.trim().toLowerCase(),
-          creator_email: user.email,
-        },
-      }).catch(() => {});
+      if (data?.created) {
+        supabase.functions.invoke("notify-new-org", {
+          body: {
+            org_name: orgName.trim(),
+            domain: domain.trim().toLowerCase(),
+            creator_email: user.email,
+          },
+        }).catch(() => {});
+      }
 
-      toast.success("Organization created! Pending approval — we'll notify you once it's live.");
+      toast.success(
+        data?.created ? "Company created! It opens once it's approved." : "You've joined your company's workspace."
+      );
       queryClient.invalidateQueries({ queryKey: ["org_membership"] });
       queryClient.invalidateQueries({ queryKey: ["organization"] });
       queryClient.invalidateQueries({ queryKey: ["user_role"] });
     } catch (error: any) {
-      if (error.message?.includes("duplicate key")) {
-        toast.error("An organization with this domain already exists.");
-      } else {
-        toast.error(error.message);
-      }
+      toast.error(error.message);
     } finally {
       setCreating(false);
     }

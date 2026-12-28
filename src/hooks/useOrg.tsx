@@ -80,6 +80,7 @@ export function OrgProvider({ children }: { children: ReactNode }) {
     enabled: !!user,
     staleTime: 10 * 60 * 1000,
     initialData: cached ? { org_id: cached.orgId } : undefined,
+    initialDataUpdatedAt: 0, // shown at once, then checked with the server
     retry: 1,
   });
 
@@ -129,8 +130,11 @@ export function OrgProvider({ children }: { children: ReactNode }) {
       return data as Organization;
     },
     enabled: !!orgId,
-    staleTime: 10 * 60 * 1000,
+    // A company waiting for approval is checked often, so it opens soon after it is approved.
+    staleTime: (query) => (query.state.data?.status === "pending" ? 0 : 10 * 60 * 1000),
+    refetchInterval: (query) => (query.state.data?.status === "pending" ? 60_000 : false),
     initialData: orgInitialData,
+    initialDataUpdatedAt: 0,
     retry: 1,
   });
 
