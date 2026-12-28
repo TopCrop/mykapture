@@ -24,14 +24,19 @@ export function ConnectionStatusBar() {
   const [syncing, setSyncing] = useState(false);
   const [showFailed, setShowFailed] = useState(false);
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback(async () => {
     if (!userId) {
       setQueueCount(0);
       setFailed([]);
       return;
     }
-    setQueueCount(getQueuedLeadsCount(userId));
-    setFailed(getFailedLeads(userId));
+    try {
+      const [count, failedLeads] = await Promise.all([getQueuedLeadsCount(userId), getFailedLeads(userId)]);
+      setQueueCount(count);
+      setFailed(failedLeads);
+    } catch (error) {
+      console.error("Could not read waiting leads:", error);
+    }
   }, [userId]);
 
   useEffect(() => {
@@ -62,14 +67,14 @@ export function ConnectionStatusBar() {
 
   const handleRetry = async (id: string) => {
     if (!userId) return;
-    retryFailedLead(userId, id);
+    await retryFailedLead(userId, id);
     toast.message("Retrying lead…");
     await handleSync();
   };
 
-  const handleDiscard = (id: string) => {
+  const handleDiscard = async (id: string) => {
     if (!userId) return;
-    discardFailedLead(userId, id);
+    await discardFailedLead(userId, id);
     toast.message("Failed lead discarded");
   };
 

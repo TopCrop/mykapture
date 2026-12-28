@@ -8,6 +8,8 @@ import { toast } from "sonner";
 import jsQR from "jsqr";
 import { supabase } from "@/integrations/supabase/client";
 import { useOrg } from "@/hooks/useOrg";
+import { callFunction } from "@/lib/callFunction";
+import { toCardJpeg, visibleRegion } from "@/lib/cardImage";
 
 interface ExtractedContact {
   name?: string;
@@ -22,6 +24,9 @@ interface BusinessCardScannerProps {
   open: boolean;
   onClose: () => void;
   onExtracted: (contact: ExtractedContact) => void;
+  /** The sign-in expired while reading a card: keep the rep's unsaved lead safe. */
+  onSignInExpired?: () => void;
+  onSignInRestored?: () => void;
 }
 
 // Parse vCard text into ExtractedContact
@@ -111,55 +116,18 @@ function parseQRContent(content: string): { contact: ExtractedContact; source: s
   return { contact: {}, source: "text" };
 }
 
-// Resize image to reduce payload size for the edge function
-function resizeImage(file: File | Blob, maxWidth = 800, maxHeight = 800, quality = 0.6): Promise<string> {
+// Load an uploaded photo and prepare it for card reading
+function prepareUpload(file: File | Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     const reader = new FileReader();
     reader.onload = () => {
-      img.onload = () => {
-        const canvas = document.createElement("canvas");
-        let { width, height } = img;
-        if (width > maxWidth || height > maxHeight) {
-          const ratio = Math.min(maxWidth / width, maxHeight / height);
-          width = Math.round(width * ratio);
-          height = Math.round(height * ratio);
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d")!;
-        ctx.drawImage(img, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL("image/jpeg", quality);
-        resolve(dataUrl);
-      };
+      img.onload = () => resolve(toCardJpeg(img, { x: 0, y: 0, width: img.width, height: img.height }));
       img.onerror = () => reject(new Error("Failed to load image"));
       img.src = reader.result as string;
     };
     reader.onerror = () => reject(new Error("Failed to read file"));
     reader.readAsDataURL(file);
-  });
-}
-
-// Resize from a data URL string
-function resizeDataUrl(dataUrl: string, maxWidth = 800, maxHeight = 800, quality = 0.5): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      const canvas = document.createElement("canvas");
-      let { width, height } = img;
-      if (width > maxWidth || height > maxHeight) {
-        const ratio = Math.min(maxWidth / width, maxHeight / height);
-        width = Math.round(width * ratio);
-        height = Math.round(height * ratio);
-      }
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d")!;
-      ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL("image/jpeg", quality));
-    };
-    img.onerror = () => reject(new Error("Failed to resize"));
-    img.src = dataUrl;
   });
 }
 
@@ -178,7 +146,7 @@ function downloadPreview(dataUrl: string, contact?: { name?: string; company?: s
   }
 }
 
-export function BusinessCardScanner({ open, onClose, onExtracted }: BusinessCardScannerProps) {
+export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpired, onSignInRestored }: BusinessCardScannerProps) {
   const { orgId } = useOrg();
   const [scanning, setScanning] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
@@ -229,7 +197,8 @@ export function BusinessCardScanner({ open, onClose, onExtracted }: BusinessCard
   const startCamera = useCallback(async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
+        // An ideal far above any phone camera makes the browser pick its largest size.
+        video: { facingMode: "environment", width: { ideal: 4096 }, height: { ideal: 4096 } },
       });
       streamRef.current = stream;
       setCameraActive(true);
@@ -379,29 +348,17 @@ export function BusinessCardScanner({ open, onClose, onExtracted }: BusinessCard
     reader.readAsDataURL(file);
   };
 
-  const capturePhoto = useCallback(async () => {
+  const capturePhoto = () => {
     const video = videoRef.current;
-    if (!video) return;
-    // Crop to viewfinder region (inset-4 = 16px on all sides)
-    const inset = 16;
-    const scaleX = video.videoWidth / video.clientWidth;
-    const scaleY = video.videoHeight / video.clientHeight;
-    const sx = inset * scaleX;
-    const sy = inset * scaleY;
-    const sWidth = (video.clientWidth - inset * 2) * scaleX;
-    const sHeight = (video.clientHeight - inset * 2) * scaleY;
-    const croppedCanvas = document.createElement("canvas");
-    croppedCanvas.width = sWidth;
-    croppedCanvas.height = sHeight;
-    const croppedCtx = croppedCanvas.getContext("2d")!;
-    croppedCtx.drawImage(video, sx, sy, sWidth, sHeight, 0, 0, sWidth, sHeight);
-    const dataUrl = croppedCanvas.toDataURL("image/jpeg", 0.65);
-    // Resize for upload (max 800px, JPEG quality 0.65)
-    const resized = await resizeDataUrl(dataUrl, 800, 800, 0.65);
+    if (!video || !video.videoWidth) return;
+    const dataUrl = toCardJpeg(
+      video,
+      visibleRegion(video.videoWidth, video.videoHeight, video.clientWidth, video.clientHeight)
+    );
     stopCamera();
-    setPreview(resized);
-    processBase64(resized);
-  }, [stopCamera]);
+    setPreview(dataUrl);
+    processBase64(dataUrl);
+  };
 
   const enterManualMode = (message: string) => {
     setManualMode(true);
@@ -429,20 +386,21 @@ export function BusinessCardScanner({ open, onClose, onExtracted }: BusinessCard
       const timeout = setTimeout(() => controller.abort(), 30000);
 
       setScanStatus("Reading card with AI...");
-      const response = await fetch(
-        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/scan-business-card`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
-          },
-          body: JSON.stringify({ imageBase64: base64 }),
-          signal: controller.signal,
-        }
+      const response = await callFunction(
+        "scan-business-card",
+        { imageBase64: base64 },
+        { signal: controller.signal, onSignInExpired, onSignInRestored }
       );
 
       clearTimeout(timeout);
+
+      if (response.status === 401) {
+        // Still refused after refreshing: always keep the photo, whatever the auto-save setting.
+        downloadPreview(dataUrl);
+        setScanStatus(null);
+        enterManualMode("Your sign-in has expired — card photo saved to device. Enter the details manually.");
+        return;
+      }
 
       if (!response.ok) {
         const err = await response.json().catch(() => ({ error: "Scan failed" }));
@@ -477,7 +435,7 @@ export function BusinessCardScanner({ open, onClose, onExtracted }: BusinessCard
 
   const processImage = async (file: File) => {
     try {
-      const dataUrl = await resizeImage(file, 800, 800, 0.65);
+      const dataUrl = await prepareUpload(file);
       setPreview(dataUrl);
       processBase64(dataUrl);
     } catch (error: any) {

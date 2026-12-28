@@ -5,6 +5,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
 import { queueVoiceNoteOffline } from "@/lib/offlineQueue";
+import { callFunction } from "@/lib/callFunction";
 
 interface TranscriptionResult {
   transcription: string;
@@ -200,15 +201,7 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
       // Transcribe with 20s timeout
       const transcribeController = new AbortController();
       const response = await withTimeout(
-        fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/transcribe-voice`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
-          },
-          body: JSON.stringify({ audioBase64, format: "webm" }),
-          signal: transcribeController.signal,
-        }),
+        callFunction("transcribe-voice", { audioBase64, format: "webm" }, { signal: transcribeController.signal }),
         TIMEOUT_MS,
         transcribeController
       );

@@ -1,16 +1,30 @@
 import { supabase } from "@/integrations/supabase/client";
 import type { Database } from "@/integrations/supabase/types";
 import { toast } from "sonner";
+import { callFunction } from "@/lib/callFunction";
 
 type LeadInsert = Database["public"]["Tables"]["leads"]["Insert"];
 
 const LEGACY_QUEUE_KEY = "kapture_offline_leads";
 const LEGACY_VOICE_QUEUE_KEY = "kapture_offline_voice_notes";
 
-const queueKeyFor = (userId: string) => `kapture_offline_leads_${userId}`;
-const failedKeyFor = (userId: string) => `kapture_failed_leads_${userId}`;
+// Where earlier versions kept waiting leads. Only read now, to move them into IndexedDB.
+const oldQueueKeyFor = (userId: string) => `kapture_offline_leads_${userId}`;
+const oldFailedKeyFor = (userId: string) => `kapture_failed_leads_${userId}`;
+
+export const UPLOAD_TIMEOUT_MS = 15_000;
 
 type QueuedLead = LeadInsert & { id: string; org_id: string; _queuedAt?: string; _userId?: string };
+
+interface LeadRecord {
+  id: string;
+  userId: string;
+  status: "pending" | "failed";
+  lead: QueuedLead;
+  queuedAt: string;
+  error?: string;
+  failedAt?: string;
+}
 
 let isSyncing = false;
 let pollInterval: ReturnType<typeof setInterval> | null = null;
@@ -24,51 +38,175 @@ function emitQueueChanged() {
   } catch {}
 }
 
-// ── Lead queue (localStorage, small payloads) ──
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function queueLeadOffline(
-  lead: LeadInsert,
-  opts: { orgId: string; userId: string }
-) {
-  const key = queueKeyFor(opts.userId);
-  const queue = readQueue(key);
-  const id =
-    (lead as any).id ||
-    (typeof crypto !== "undefined" && "randomUUID" in crypto
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  queue.push({
-    ...lead,
-    id,
-    org_id: opts.orgId,
-    _queuedAt: new Date().toISOString(),
-    _userId: opts.userId,
-  } as QueuedLead);
-  localStorage.setItem(key, JSON.stringify(queue));
-  emitQueueChanged();
+/** A lead's permanent ID, made on the phone and reused for every upload attempt. */
+export function newId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
+  return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
+    (Number(c) ^ (Math.floor(Math.random() * 256) & (15 >> (Number(c) / 4)))).toString(16)
+  );
 }
 
-function readQueue(key: string): QueuedLead[] {
+// ── IndexedDB (leads are stored one record each) ──
+
+const IDB_NAME = "kapture_offline";
+const IDB_VERSION = 2;
+const IDB_STORE = "voice_notes";
+const LEAD_STORE = "leads";
+
+function openDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE, { keyPath: "id" });
+      }
+      if (!db.objectStoreNames.contains(LEAD_STORE)) {
+        db.createObjectStore(LEAD_STORE, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error("Phone storage is busy in another tab"));
+  });
+}
+
+function idbReq<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+/** Runs `work` in one transaction and resolves only once the phone has committed it. */
+async function withLeadStore<T>(
+  mode: IDBTransactionMode,
+  work: (store: IDBObjectStore) => T
+): Promise<T> {
+  const db = await openDB();
   try {
-    return JSON.parse(localStorage.getItem(key) || "[]");
-  } catch {
-    return [];
+    const tx = db.transaction(LEAD_STORE, mode);
+    const done = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error("Phone storage write was cancelled"));
+    });
+    const result = work(tx.objectStore(LEAD_STORE));
+    await done;
+    return result;
+  } finally {
+    db.close();
   }
 }
 
-export function getOfflineQueue(userId?: string): QueuedLead[] {
-  if (userId) return readQueue(queueKeyFor(userId));
-  return readQueue(LEGACY_QUEUE_KEY);
+async function readRecords(): Promise<LeadRecord[]> {
+  const request = await withLeadStore("readonly", (store) => store.getAll() as IDBRequest<LeadRecord[]>);
+  return request.result.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt));
 }
 
-export function clearOfflineQueue(userId?: string) {
-  if (userId) localStorage.removeItem(queueKeyFor(userId));
-  else localStorage.removeItem(LEGACY_QUEUE_KEY);
+const putRecord = (record: LeadRecord) =>
+  withLeadStore("readwrite", (store) => void store.put(record));
+
+const deleteRecord = (id: string) =>
+  withLeadStore("readwrite", (store) => void store.delete(id));
+
+// ── Moving leads out of the old localStorage lists ──
+
+function readOldList(key: string): any[] {
+  try {
+    const list = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return []; // unreadable data is left where it is
+  }
+}
+
+async function moveOldList(key: string, userId: string, status: LeadRecord["status"]) {
+  let items = readOldList(key);
+  if (items.length === 0) return;
+
+  // Give every lead its permanent ID before copying, so a move that is
+  // interrupted and repeated cannot create a second copy.
+  if (items.some((item) => !UUID_PATTERN.test(item.id))) {
+    items = items.map((item) => (UUID_PATTERN.test(item.id) ? item : { ...item, id: newId() }));
+    localStorage.setItem(key, JSON.stringify(items));
+  }
+
+  await withLeadStore("readwrite", (store) => {
+    for (const item of items) {
+      const { _error, _failedAt, ...lead } = item;
+      const existing = store.get(item.id);
+      existing.onsuccess = () => {
+        if (existing.result) return;
+        store.add({
+          id: item.id,
+          userId,
+          status,
+          lead,
+          queuedAt: item._queuedAt ?? new Date().toISOString(),
+          error: _error,
+          failedAt: _failedAt,
+        } satisfies LeadRecord);
+      };
+    }
+  });
+
+  // Remove only what was copied; anything added meanwhile stays for next time.
+  const moved = new Set(items.map((item) => item.id));
+  const left = readOldList(key).filter((item) => !moved.has(item.id));
+  if (left.length) localStorage.setItem(key, JSON.stringify(left));
+  else localStorage.removeItem(key);
+}
+
+export async function migrateOldQueues(userId: string): Promise<void> {
+  try {
+    await moveOldList(oldQueueKeyFor(userId), userId, "pending");
+    await moveOldList(LEGACY_QUEUE_KEY, userId, "pending");
+    await moveOldList(oldFailedKeyFor(userId), userId, "failed");
+  } catch (error) {
+    // The old lists are only cleared after a successful copy, so nothing is lost.
+    console.error("Could not move waiting leads yet:", error);
+  }
+}
+
+// ── Lead queue ──
+
+/** Rejects if the phone could not store the lead; the caller must then keep the form open. */
+export async function queueLeadOffline(
+  lead: LeadInsert,
+  opts: { orgId: string; userId: string }
+): Promise<void> {
+  const id = lead.id || newId();
+  const queuedAt = new Date().toISOString();
+  await putRecord({
+    id,
+    userId: opts.userId,
+    status: "pending",
+    queuedAt,
+    lead: { ...lead, id, org_id: opts.orgId, _queuedAt: queuedAt, _userId: opts.userId },
+  });
   emitQueueChanged();
 }
 
-export function getQueuedLeadsCount(userId: string): number {
-  return readQueue(queueKeyFor(userId)).length + readQueue(LEGACY_QUEUE_KEY).length;
+async function recordsFor(userId: string, status: LeadRecord["status"]): Promise<LeadRecord[]> {
+  await migrateOldQueues(userId);
+  return (await readRecords()).filter((r) => r.userId === userId && r.status === status);
+}
+
+export async function getOfflineQueue(userId: string): Promise<QueuedLead[]> {
+  return (await recordsFor(userId, "pending")).map((r) => r.lead);
+}
+
+export async function getQueuedLeadsCount(userId: string): Promise<number> {
+  const stored = (await recordsFor(userId, "pending")).length;
+  // Anything that could not be moved yet is still waiting too.
+  return stored + readOldList(oldQueueKeyFor(userId)).length + readOldList(LEGACY_QUEUE_KEY).length;
 }
 
 export interface FailedLead {
@@ -80,32 +218,26 @@ export interface FailedLead {
   [k: string]: any;
 }
 
-export function getFailedLeads(userId: string): FailedLead[] {
-  return readQueue(failedKeyFor(userId)) as any;
+export async function getFailedLeads(userId: string): Promise<FailedLead[]> {
+  return (await recordsFor(userId, "failed")).map((r) => ({
+    ...r.lead,
+    _error: r.error,
+    _failedAt: r.failedAt,
+  }));
 }
 
-export function retryFailedLead(userId: string, id: string) {
-  const failedKey = failedKeyFor(userId);
-  const failed = readQueue(failedKey) as any[];
-  const idx = failed.findIndex((l) => l.id === id);
-  if (idx < 0) return;
-  const [item] = failed.splice(idx, 1);
-  delete item._error;
-  delete item._failedAt;
-  const activeKey = queueKeyFor(userId);
-  const active = readQueue(activeKey);
-  active.push(item);
-  localStorage.setItem(activeKey, JSON.stringify(active));
-  if (failed.length) localStorage.setItem(failedKey, JSON.stringify(failed));
-  else localStorage.removeItem(failedKey);
+export async function retryFailedLead(userId: string, id: string): Promise<void> {
+  const record = (await recordsFor(userId, "failed")).find((r) => r.id === id);
+  if (!record) return;
+  const { error, failedAt, ...rest } = record;
+  await putRecord({ ...rest, status: "pending" });
   emitQueueChanged();
 }
 
-export function discardFailedLead(userId: string, id: string) {
-  const failedKey = failedKeyFor(userId);
-  const failed = (readQueue(failedKey) as any[]).filter((l) => l.id !== id);
-  if (failed.length) localStorage.setItem(failedKey, JSON.stringify(failed));
-  else localStorage.removeItem(failedKey);
+export async function discardFailedLead(userId: string, id: string): Promise<void> {
+  const record = (await recordsFor(userId, "failed")).find((r) => r.id === id);
+  if (!record) return;
+  await deleteRecord(id);
   emitQueueChanged();
 }
 
@@ -120,6 +252,30 @@ function isRlsError(err: any) {
   );
 }
 
+/** One upload with a hard time limit. Returns null once the server has the lead. */
+async function uploadLead(lead: QueuedLead): Promise<any> {
+  const { _queuedAt, _userId, ...payload } = lead;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const timedOut = new Promise<{ error: unknown }>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve({ error: new Error("Upload timed out") });
+    }, UPLOAD_TIMEOUT_MS);
+  });
+  try {
+    const { error } = await Promise.race([
+      supabase.from("leads").insert(payload as any).abortSignal(controller.signal),
+      timedOut,
+    ]);
+    return error;
+  } catch (error) {
+    return error;
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
 export async function syncOfflineQueue(): Promise<{ synced: number; failed: number }> {
   if (isSyncing) return { synced: 0, failed: 0 };
   isSyncing = true;
@@ -128,49 +284,29 @@ export async function syncOfflineQueue(): Promise<{ synced: number; failed: numb
     const session = sessionData?.session;
     if (!session) return { synced: 0, failed: 0 };
 
-    const userId = session.user.id;
-    const key = queueKeyFor(userId);
-
-    const legacy = readQueue(LEGACY_QUEUE_KEY);
-    if (legacy.length > 0) {
-      const existing = readQueue(key);
-      localStorage.setItem(key, JSON.stringify([...existing, ...legacy]));
-      localStorage.removeItem(LEGACY_QUEUE_KEY);
-    }
-
-    const queue = readQueue(key);
+    const queue = await recordsFor(session.user.id, "pending");
     if (queue.length === 0) return { synced: 0, failed: 0 };
 
     let synced = 0;
     let failed = 0;
     let permanentFailures = 0;
-    const remaining: QueuedLead[] = [];
-    const failedKey = failedKeyFor(userId);
-    const failedStore: any[] = readQueue(failedKey) as any;
 
-    for (const item of queue) {
-      const { _queuedAt, _userId, ...payload } = item;
-      const { error } = await supabase.from("leads").insert(payload as any);
-      if (!error) {
-        synced++;
-      } else if (isUniqueViolation(error)) {
+    // Each lead is updated on its own, so leads saved while this runs are untouched.
+    for (const record of queue) {
+      const error = await uploadLead(record.lead);
+      if (!error || isUniqueViolation(error)) {
+        // A duplicate ID means the server already has this lead.
+        await deleteRecord(record.id);
         synced++;
       } else if (isRlsError(error)) {
         permanentFailures++;
-        failedStore.push({ ...item, _error: error.message, _failedAt: new Date().toISOString() });
+        await putRecord({ ...record, status: "failed", error: error.message, failedAt: new Date().toISOString() });
       } else {
         failed++;
-        remaining.push(item);
       }
     }
 
-    if (remaining.length > 0) {
-      localStorage.setItem(key, JSON.stringify(remaining));
-    } else {
-      localStorage.removeItem(key);
-    }
     if (permanentFailures > 0) {
-      localStorage.setItem(failedKey, JSON.stringify(failedStore));
       toast.error(
         `${permanentFailures} lead${permanentFailures !== 1 ? "s" : ""} couldn't sync (event may be closed). Check Leads > Pending.`
       );
@@ -187,10 +323,6 @@ export async function syncOfflineQueue(): Promise<{ synced: number; failed: numb
 
 // ── Voice note offline queue (IndexedDB, stores Blobs) ──
 
-const IDB_NAME = "kapture_offline";
-const IDB_VERSION = 1;
-const IDB_STORE = "voice_notes";
-
 export interface QueuedVoiceNote {
   id: string;
   leadClientId: string;
@@ -199,37 +331,13 @@ export interface QueuedVoiceNote {
   createdAt: string;
 }
 
-function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        db.createObjectStore(IDB_STORE, { keyPath: "id" });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-function idbReq<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
 export async function queueVoiceNoteOffline(
   blob: Blob,
   userId: string,
   leadClientId: string
 ): Promise<string> {
   const db = await openDB();
-  const id =
-    typeof crypto !== "undefined" && "randomUUID" in crypto
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const id = newId();
   const record: QueuedVoiceNote = {
     id,
     leadClientId,
@@ -333,17 +441,7 @@ export async function syncOfflineVoiceNotes(): Promise<{ synced: number; failed:
       // Transcribe (best-effort — don't block deletion if it fails)
       try {
         const audioBase64 = await blobToBase64Async(note.blob);
-        const response = await fetch(
-          `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/transcribe-voice`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
-            },
-            body: JSON.stringify({ audioBase64, format: "webm" }),
-          }
-        );
+        const response = await callFunction("transcribe-voice", { audioBase64, format: "webm" });
         if (response.ok) {
           const result = await response.json();
           if (result?.transcription) {
@@ -369,17 +467,18 @@ export async function syncOfflineVoiceNotes(): Promise<{ synced: number; failed:
 
 // ── Auto-sync triggers ──
 
-function hasAnyQueuedLeads(): boolean {
+async function hasAnyQueuedLeads(): Promise<boolean> {
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
-    if (!k) continue;
-    if (k === LEGACY_QUEUE_KEY || k.startsWith("kapture_offline_leads_")) {
-      try {
-        if ((JSON.parse(localStorage.getItem(k) || "[]") as any[]).length > 0) return true;
-      } catch {}
+    if (k && (k === LEGACY_QUEUE_KEY || k.startsWith("kapture_offline_leads_"))) {
+      if (readOldList(k).length > 0) return true;
     }
   }
-  return false;
+  try {
+    return (await readRecords()).some((r) => r.status === "pending");
+  } catch {
+    return false;
+  }
 }
 
 export function initOfflineSync(onSync?: (result: { synced: number; failed: number }) => void) {
@@ -394,7 +493,7 @@ export function initOfflineSync(onSync?: (result: { synced: number; failed: numb
     if (combined.synced > 0 || combined.failed > 0) onSync?.(combined);
 
     const voiceRemaining = (await getAllVoiceNotes()).length > 0;
-    if (hasAnyQueuedLeads() || voiceRemaining) {
+    if ((await hasAnyQueuedLeads()) || voiceRemaining) {
       if (!pollInterval) {
         pollInterval = setInterval(run, 60_000);
       }

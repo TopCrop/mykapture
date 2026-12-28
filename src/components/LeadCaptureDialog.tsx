@@ -22,7 +22,7 @@ import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip
 import { toast } from "sonner";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
-import { queueLeadOffline } from "@/lib/offlineQueue";
+import { queueLeadOffline, newId } from "@/lib/offlineQueue";
 import type { LeadClassification } from "@/types/lead";
 
 const DEFAULT_NEED_OPTIONS = ["automation", "integration", "analytics", "reporting", "marketing", "security", "compliance", "other"];
@@ -87,11 +87,9 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
   const [classOverride, setClassOverride] = useState<LeadClassification | "">("");
   const [voiceNoteUrl, setVoiceNoteUrl] = useState("");
   const [transcription, setTranscription] = useState("");
-  const newLeadId = () =>
-    typeof crypto !== "undefined" && "randomUUID" in crypto
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const [leadClientId, setLeadClientId] = useState<string>(() => newLeadId());
+  // Made once per lead and reused for every attempt, so a retry never creates a duplicate.
+  const [leadClientId, setLeadClientId] = useState<string>(() => newId());
+  const [savingOnDevice, setSavingOnDevice] = useState(false);
 
   // Attention To (Quick mode only)
   const [attentionToUserId, setAttentionToUserId] = useState<string | null>(null);
@@ -225,6 +223,48 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
     setNeeds((prev) => (prev.includes(need) ? prev.filter((n) => n !== need) : [...prev, need]));
   };
 
+  // If the sign-in expires mid-capture the app may return to the sign-in screen,
+  // so the unsaved lead is set aside and put back the next time the form opens.
+  const draftKey = user ? `kapture_lead_draft_${user.id}` : null;
+  const keepDraft = () => {
+    if (!draftKey) return;
+    try {
+      localStorage.setItem(draftKey, JSON.stringify({
+        leadClientId, captureMode, step, name, title, company, email, phone, website, currentSolution,
+        budget, authority, needs, timeline, employees, eventId, notes, classOverride, voiceNoteUrl,
+        transcription, attentionToUserId, attentionToName, bookFollowUp, followUpTime,
+        followUpDuration, meetingType, followUpDate: followUpDate?.toISOString(),
+      }));
+    } catch (error) {
+      console.error("Could not set the lead aside:", error);
+    }
+  };
+  const dropDraft = () => {
+    if (draftKey) localStorage.removeItem(draftKey);
+  };
+  useEffect(() => {
+    if (!open || !draftKey) return;
+    let d: any;
+    try {
+      d = JSON.parse(localStorage.getItem(draftKey) || "null");
+    } catch {
+      d = null;
+    }
+    if (!d) return;
+    localStorage.removeItem(draftKey);
+    setLeadClientId(d.leadClientId); setCaptureMode(d.captureMode); setStep(d.step);
+    setName(d.name); setTitle(d.title); setCompany(d.company); setEmail(d.email); setPhone(d.phone);
+    setWebsite(d.website); setCurrentSolution(d.currentSolution); setBudget(d.budget);
+    setAuthority(d.authority); setNeeds(d.needs); setTimeline(d.timeline); setEmployees(d.employees);
+    setEventId(d.eventId); setNotes(d.notes); setClassOverride(d.classOverride);
+    setVoiceNoteUrl(d.voiceNoteUrl); setTranscription(d.transcription);
+    setAttentionToUserId(d.attentionToUserId); setAttentionToName(d.attentionToName);
+    setBookFollowUp(d.bookFollowUp); setFollowUpTime(d.followUpTime);
+    setFollowUpDuration(d.followUpDuration); setMeetingType(d.meetingType);
+    setFollowUpDate(d.followUpDate ? new Date(d.followUpDate) : undefined);
+    toast.info("Restored the lead you were entering.");
+  }, [open, draftKey]);
+
   const resetForm = () => {
     setStep(1);
     setCaptureMode(mode);
@@ -232,7 +272,8 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
     setBudget(""); setAuthority(""); setNeeds([]); setTimeline(""); setEmployees("");
     setEventId(""); setNotes(""); setClassOverride("");
     setDuplicateInfo(null);
-    setVoiceNoteUrl(""); setTranscription(""); setLeadClientId(newLeadId());
+    setVoiceNoteUrl(""); setTranscription(""); setLeadClientId(newId());
+    dropDraft();
     setFollowUpDate(undefined); setFollowUpTime("10:00"); setFollowUpDuration("30");
     setMeetingType("call"); setBookFollowUp(false); setNameAttempted(false);
     setShowEventWarning(false);
@@ -267,7 +308,7 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
   };
 
   const handleSubmit = async () => {
-    if (!user) return;
+    if (!user || savingOnDevice) return;
     const finalClassification = classOverride || scoring.classification;
     const leadData = {
       id: leadClientId,
@@ -296,33 +337,34 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
       attention_to_name: attentionToName || null,
     } as any;
 
-    if (!navigator.onLine) {
+    // The form is cleared only after the phone confirms it has the lead.
+    const saveOnDevice = async (message: string) => {
       if (!orgId || !user?.id) {
         toast.error("Cannot save offline without an organization context.");
         return;
       }
-      queueLeadOffline(leadData, { orgId, userId: user.id });
-      toast.success("Lead saved offline! Will sync when connected.");
+      setSavingOnDevice(true);
+      try {
+        await queueLeadOffline(leadData, { orgId, userId: user.id });
+      } catch (error) {
+        console.error("Saving on the device failed:", error);
+        toast.error(
+          "This lead was NOT saved: your phone couldn't store it. Keep this form open and try again when you have signal.",
+          { duration: 15_000 }
+        );
+        return;
+      } finally {
+        setSavingOnDevice(false);
+      }
+      toast.success(message);
       resetForm();
       onClose();
+    };
+
+    if (!navigator.onLine) {
+      await saveOnDevice("Lead saved offline! Will sync when connected.");
       return;
     }
-
-    const queueAsOffline = (reason: "offline" | "slow") => {
-      if (!orgId || !user?.id) {
-        toast.error("Cannot save offline without an organization context.");
-        return false;
-      }
-      queueLeadOffline(leadData, { orgId, userId: user.id });
-      toast.success(
-        reason === "slow"
-          ? "Slow connection — lead saved on device and will sync automatically"
-          : "Lead saved offline! Will sync when connected."
-      );
-      resetForm();
-      onClose();
-      return true;
-    };
 
     const isNetworkError = (err: any) => {
       if (!err) return false;
@@ -352,12 +394,17 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
       ]);
     } catch (error: any) {
       if (isNetworkError(error)) {
-        queueAsOffline("slow");
+        createLead.reset(); // the stalled request must not leave the button disabled
+        await saveOnDevice("Slow connection — lead saved on device and will sync automatically");
         return;
       }
-      console.error("Lead capture failed:", error);
-      toast.error(error?.message || "Failed to capture lead. Please try again.");
-      return;
+      // A duplicate ID means an earlier attempt already reached the server.
+      if (error?.code !== "23505") {
+        console.error("Lead capture failed:", error);
+        toast.error(error?.message || "Failed to capture lead. Please try again.");
+        return;
+      }
+      created = { id: leadClientId };
     }
 
     // Lead is saved — secondary actions must not block success
@@ -614,9 +661,9 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
                   setShowEventWarning(false);
                   handleSubmit();
                 }
-              }} disabled={!name.trim() || createLead.isPending}>
+              }} disabled={!name.trim() || createLead.isPending || savingOnDevice}>
                 {createLead.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Zap className="mr-2 h-4 w-4" />}
-                {createLead.isPending ? "Saving…" : !navigator.onLine ? "Save Offline" : "Capture Lead"}
+                {createLead.isPending || savingOnDevice ? "Saving…" : !navigator.onLine ? "Save Offline" : "Capture Lead"}
               </Button>
 
               <p className="text-[10px] text-muted-foreground text-center">
@@ -1012,9 +1059,9 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
 
               <div className="flex gap-2">
                 <Button variant="outline" className="flex-1" onClick={() => setStep(2)}>Back</Button>
-                <Button className="flex-1" onClick={handleSubmit} disabled={createLead.isPending}>
+                <Button className="flex-1" onClick={handleSubmit} disabled={createLead.isPending || savingOnDevice}>
                   {createLead.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-                  {createLead.isPending ? "Saving…" : !navigator.onLine ? "Save Offline" : "Capture Lead"}
+                  {createLead.isPending || savingOnDevice ? "Saving…" : !navigator.onLine ? "Save Offline" : "Capture Lead"}
                 </Button>
               </div>
             </div>
@@ -1022,7 +1069,13 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
         </DialogContent>
       </Dialog>
 
-      <BusinessCardScanner open={scannerOpen} onClose={() => setScannerOpen(false)} onExtracted={handleCardScanned} />
+      <BusinessCardScanner
+        open={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onExtracted={handleCardScanned}
+        onSignInExpired={keepDraft}
+        onSignInRestored={dropDraft}
+      />
     </>
   );
 }

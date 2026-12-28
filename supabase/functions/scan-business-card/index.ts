@@ -1,4 +1,5 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { REQUIRE_SIGN_IN, refusalForNonMember } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -18,6 +19,15 @@ serve(async (req) => {
       return new Response(JSON.stringify({ status: "warm" }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
+    }
+    if (REQUIRE_SIGN_IN) {
+      const refusal = await refusalForNonMember(req);
+      if (refusal) {
+        return new Response(JSON.stringify({ error: refusal.error }), {
+          status: refusal.status,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
     }
     const { imageBase64 } = body;
     if (!imageBase64) {
