@@ -217,6 +217,9 @@ export function LeadCaptureDialog({ open, onClose, mode = "full" }: LeadCaptureD
     bant_authority: authority || null,
     bant_timeline: timeline || null,
     bant_employees: employees || null,
+    quick: captureMode === "quick"
+      ? { hasEmail: !!email.trim(), hasPhone: !!phone.trim(), hasNotes: !!(notes.trim() || transcription) }
+      : undefined,
   });
 
   const toggleNeed = (need: string) => {

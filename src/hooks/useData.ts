@@ -603,6 +603,29 @@ export function useDeleteSolutionOption() {
   });
 }
 
+const TOP_TITLE = /\b(ceo|cto|cfo|coo|cio|cmo|vp|president|founder|owner|chief)\b/;
+const SENIOR_TITLE = /\b(director|head|senior|lead)\b/;
+const MANAGER_TITLE = /\b(manager|supervisor)\b/;
+
+const classify = (score: number) => (score >= 75 ? "hot" : score >= 45 ? "warm" : "cold") as "hot" | "warm" | "cold";
+
+function scoreQuickLead(
+  rawTitle: string | null | undefined,
+  seen: { hasEmail: boolean; hasPhone: boolean; hasNotes: boolean }
+) {
+  const reasons: string[] = [];
+  const title = (rawTitle || "").toLowerCase();
+  let score = 10;
+  if (TOP_TITLE.test(title)) { score = 50; reasons.push("C-level/VP title"); }
+  else if (SENIOR_TITLE.test(title)) { score = 35; reasons.push("Senior title"); }
+  else if (MANAGER_TITLE.test(title)) { score = 25; reasons.push("Manager title"); }
+  else if (title) { reasons.push("Individual contributor"); }
+  if (seen.hasEmail) { score += 15; reasons.push("Email captured"); }
+  if (seen.hasPhone) { score += 15; reasons.push("Phone captured"); }
+  if (seen.hasNotes) { score += 10; reasons.push("Conversation noted"); }
+  return { score, classification: classify(score), reasons };
+}
+
 // Lead scoring logic
 export function calculateLeadScore(lead: {
   title?: string | null;
@@ -610,16 +633,21 @@ export function calculateLeadScore(lead: {
   bant_authority?: string | null;
   bant_timeline?: string | null;
   bant_employees?: string | null;
+  /** Quick capture never asks the BANT questions, so it is scored on what it does ask. */
+  quick?: { hasEmail: boolean; hasPhone: boolean; hasNotes: boolean };
 }): { score: number; classification: "hot" | "warm" | "cold"; reasons: string[] } {
+  const bantAnswered = lead.bant_budget || lead.bant_authority || lead.bant_timeline || lead.bant_employees;
+  if (lead.quick && !bantAnswered) return scoreQuickLead(lead.title, lead.quick);
+
   let score = 0;
   const reasons: string[] = [];
 
   const title = (lead.title || "").toLowerCase();
-  if (/\b(ceo|cto|cfo|coo|cio|cmo|vp|president|founder|owner|chief)\b/.test(title)) {
+  if (TOP_TITLE.test(title)) {
     score += 25; reasons.push("C-level/VP title");
-  } else if (/\b(director|head|senior|lead)\b/.test(title)) {
+  } else if (SENIOR_TITLE.test(title)) {
     score += 15; reasons.push("Senior title");
-  } else if (/\b(manager|supervisor)\b/.test(title)) {
+  } else if (MANAGER_TITLE.test(title)) {
     score += 10; reasons.push("Manager title");
   } else {
     score += 5; reasons.push("Individual contributor");
@@ -642,7 +670,5 @@ export function calculateLeadScore(lead: {
   else if (lead.bant_employees === "500-1000") { score = Math.min(100, score + 3); }
 
   score = Math.min(100, score);
-  const classification = score >= 75 ? "hot" : score >= 45 ? "warm" : "cold";
-
-  return { score, classification, reasons };
+  return { score, classification: classify(score), reasons };
 }
