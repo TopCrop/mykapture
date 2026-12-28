@@ -209,6 +209,12 @@ export async function getQueuedLeadsCount(userId: string): Promise<number> {
   return stored + readOldList(oldQueueKeyFor(userId)).length + readOldList(LEGACY_QUEUE_KEY).length;
 }
 
+/** Leads and voice notes of this person that are only on this phone. */
+export async function countWaiting(userId: string): Promise<number> {
+  const notes = (await getAllVoiceNotes()).filter((note) => note.userId === userId);
+  return (await getQueuedLeadsCount(userId)) + (await recordsFor(userId, "failed")).length + notes.length;
+}
+
 export interface FailedLead {
   id: string;
   name?: string | null;
@@ -299,6 +305,9 @@ export async function syncOfflineQueue(): Promise<{ synced: number; failed: numb
         await deleteRecord(record.id);
         synced++;
       } else if (isRlsError(error)) {
+        // Refused because the person signed out meanwhile: leave it waiting for them.
+        const { data: now } = await supabase.auth.getSession();
+        if (now?.session?.user.id !== session.user.id) break;
         permanentFailures++;
         await putRecord({ ...record, status: "failed", error: error.message, failedAt: new Date().toISOString() });
       } else {
@@ -331,13 +340,23 @@ export interface QueuedVoiceNote {
   createdAt: string;
 }
 
+/** The recording's kind ("webm" or "mp4"), used for its file name and for transcription. */
+export const audioFormat = (blob: Blob) => (blob.type.includes("mp4") ? "mp4" : "webm");
+
+/** Each recording has its own file, so sending it twice can never replace another one. */
+export const voiceNotePath = (userId: string, leadClientId: string, noteId: string, blob: Blob) =>
+  `${userId}/${leadClientId}-${noteId}.${audioFormat(blob)}`;
+
+export const wasAlreadyUploaded = (error: any) =>
+  String(error?.statusCode ?? error?.status) === "409" || error?.error === "Duplicate";
+
 export async function queueVoiceNoteOffline(
   blob: Blob,
   userId: string,
-  leadClientId: string
+  leadClientId: string,
+  id: string = newId()
 ): Promise<string> {
   const db = await openDB();
-  const id = newId();
   const record: QueuedVoiceNote = {
     id,
     leadClientId,
@@ -396,7 +415,10 @@ function blobToBase64Async(blob: Blob): Promise<string> {
 }
 
 export async function syncOfflineVoiceNotes(): Promise<{ synced: number; failed: number }> {
-  const notes = await getAllVoiceNotes();
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData?.session?.user.id;
+  // On a shared phone, only the person who recorded a note can upload it.
+  const notes = (await getAllVoiceNotes()).filter((note) => note.userId === userId);
   if (notes.length === 0) return { synced: 0, failed: 0 };
 
   let synced = 0;
@@ -415,11 +437,11 @@ export async function syncOfflineVoiceNotes(): Promise<{ synced: number; failed:
         continue;
       }
 
-      const fileName = `${note.userId}/${note.leadClientId}.webm`;
+      const fileName = voiceNotePath(note.userId, note.leadClientId, note.id, note.blob);
       const { error: upErr } = await supabase.storage
         .from("voice-notes")
-        .upload(fileName, note.blob, { contentType: "audio/webm", upsert: true });
-      if (upErr) {
+        .upload(fileName, note.blob, { contentType: note.blob.type || "audio/webm" });
+      if (upErr && !wasAlreadyUploaded(upErr)) {
         failed++;
         continue;
       }
@@ -441,7 +463,7 @@ export async function syncOfflineVoiceNotes(): Promise<{ synced: number; failed:
       // Transcribe (best-effort — don't block deletion if it fails)
       try {
         const audioBase64 = await blobToBase64Async(note.blob);
-        const response = await callFunction("transcribe-voice", { audioBase64, format: "webm" });
+        const response = await callFunction("transcribe-voice", { audioBase64, format: audioFormat(note.blob) });
         if (response.ok) {
           const result = await response.json();
           if (result?.transcription) {

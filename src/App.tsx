@@ -12,25 +12,32 @@ import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import LandingPage from "./pages/Landing";
 import Index from "./pages/Index";
-import LeadsPage from "./pages/Leads";
-import EventsPage from "./pages/Events";
-import SettingsPage from "./pages/Settings";
-import DocumentationPage from "./pages/Documentation";
 import AuthPage from "./pages/Auth";
-import ResetPassword from "./pages/ResetPassword";
-import NotFound from "./pages/NotFound";
-import BrandGuidelines from "./pages/BrandGuidelines";
-import DownloadDeck from "./pages/DownloadDeck";
-import OrgSetupPage from "./pages/OrgSetup";
-import SuperAdminPage from "./pages/SuperAdmin";
-import OrgPendingPage from "./pages/OrgPending";
-import { lazy, Suspense, useEffect } from "react";
+import { Suspense, useEffect } from "react";
 import { Loader2 } from "lucide-react";
 import { initOfflineSync } from "@/lib/offlineQueue";
+import { lazyPage } from "@/lib/lazyPage";
 import { toast } from "sonner";
 
-// Lazy-loaded: Recharts (~480KB) only fetched when analytics page is visited
-const AnalyticsPage = lazy(() => import("./pages/Analytics"));
+// Only the first screens load at start; the rest load when they are opened.
+const LeadsPage = lazyPage(() => import("./pages/Leads"));
+const EventsPage = lazyPage(() => import("./pages/Events"));
+const SettingsPage = lazyPage(() => import("./pages/Settings"));
+const DocumentationPage = lazyPage(() => import("./pages/Documentation"));
+const ResetPassword = lazyPage(() => import("./pages/ResetPassword"));
+const NotFound = lazyPage(() => import("./pages/NotFound"));
+const BrandGuidelines = lazyPage(() => import("./pages/BrandGuidelines"));
+const DownloadDeck = lazyPage(() => import("./pages/DownloadDeck"));
+const OrgSetupPage = lazyPage(() => import("./pages/OrgSetup"));
+const SuperAdminPage = lazyPage(() => import("./pages/SuperAdmin"));
+const OrgPendingPage = lazyPage(() => import("./pages/OrgPending"));
+const AnalyticsPage = lazyPage(() => import("./pages/Analytics"));
+
+const pageSpinner = (
+  <div className="flex items-center justify-center h-screen">
+    <Loader2 className="h-8 w-8 animate-spin text-primary" />
+  </div>
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -81,6 +88,7 @@ const App = () => (
         <OrgProvider>
           <BrowserRouter>
             <OfflineSyncInit />
+            <Suspense fallback={pageSpinner}>
             <Routes>
               <Route path="/" element={<LandingPage />} />
               <Route path="/auth" element={<AuthPage />} />
@@ -90,7 +98,7 @@ const App = () => (
               <Route path="/dashboard" element={<ProtectedRoute><Index /></ProtectedRoute>} />
               <Route path="/leads" element={<ProtectedRoute><LeadsPage /></ProtectedRoute>} />
               <Route path="/events" element={<ProtectedRoute><EventsPage /></ProtectedRoute>} />
-              <Route path="/analytics" element={<ProtectedRoute allowedRoles={["admin", "manager", "super_admin"]}><Suspense fallback={<div className="flex items-center justify-center h-screen"><Loader2 className="h-8 w-8 animate-spin text-primary" /></div>}><AnalyticsPage /></Suspense></ProtectedRoute>} />
+              <Route path="/analytics" element={<ProtectedRoute allowedRoles={["admin", "manager", "super_admin"]}><AnalyticsPage /></ProtectedRoute>} />
               <Route path="/settings" element={<ProtectedRoute><SettingsPage /></ProtectedRoute>} />
               <Route path="/docs" element={<ProtectedRoute allowedRoles={["admin", "super_admin"]}><DocumentationPage /></ProtectedRoute>} />
               <Route path="/super-admin" element={<ProtectedRoute allowedRoles={["super_admin"]}><SuperAdminPage /></ProtectedRoute>} />
@@ -98,6 +106,7 @@ const App = () => (
               <Route path="/download-deck" element={<DownloadDeck />} />
               <Route path="*" element={<NotFound />} />
             </Routes>
+            </Suspense>
           </BrowserRouter>
         </OrgProvider>
       </AuthProvider>

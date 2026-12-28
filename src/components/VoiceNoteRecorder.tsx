@@ -4,7 +4,7 @@ import { Mic, Square, Loader2, Play, Pause, Send, Trash2, WifiOff } from "lucide
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
-import { queueVoiceNoteOffline } from "@/lib/offlineQueue";
+import { audioFormat, newId, queueVoiceNoteOffline, voiceNotePath, wasAlreadyUploaded } from "@/lib/offlineQueue";
 import { callFunction } from "@/lib/callFunction";
 
 interface TranscriptionResult {
@@ -24,6 +24,10 @@ interface VoiceNoteRecorderProps {
 const OFFLINE_PENDING_URL = "offline-pending";
 const OFFLINE_PENDING_MSG = "[Voice note pending — will upload and transcribe when online]";
 const TIMEOUT_MS = 20_000;
+
+// iPhones before iOS 18.4 can only record MP4 audio; everything else records WebM.
+const pickMimeType = () =>
+  ["audio/webm", "audio/mp4"].find((type) => MediaRecorder.isTypeSupported?.(type));
 
 function blobToBase64Async(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -65,11 +69,19 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const noteIdRef = useRef(newId());
 
   const startRecording = useCallback(async () => {
+    let stream: MediaStream;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      toast.error("Microphone access denied. Please allow microphone access.");
+      return;
+    }
+    try {
+      const mimeType = pickMimeType();
+      const mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       mediaRecorderRef.current = mediaRecorder;
       chunksRef.current = [];
 
@@ -79,10 +91,11 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
 
       mediaRecorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        const webmBlob = new Blob(chunksRef.current, { type: "audio/webm" });
-        setRecordedBlob(webmBlob);
+        const audioBlob = new Blob(chunksRef.current, { type: mediaRecorder.mimeType || mimeType || "audio/webm" });
+        noteIdRef.current = newId();
+        setRecordedBlob(audioBlob);
         if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-        audioUrlRef.current = URL.createObjectURL(webmBlob);
+        audioUrlRef.current = URL.createObjectURL(audioBlob);
       };
 
       mediaRecorder.start(250);
@@ -90,8 +103,10 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
       setRecordedBlob(null);
       setDuration(0);
       timerRef.current = setInterval(() => setDuration((d) => d + 1), 1000);
-    } catch {
-      toast.error("Microphone access denied. Please allow microphone access.");
+    } catch (error) {
+      console.error("Recording could not start:", error);
+      stream.getTracks().forEach((t) => t.stop());
+      toast.error("This phone can't record voice notes here. Please type your notes instead.");
     }
   }, []);
 
@@ -136,10 +151,10 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
     await processRecording(recordedBlob);
   }, [recordedBlob, user, leadClientId]);
 
-  const fallbackToOfflineQueue = async (webmBlob: Blob, reason: "offline" | "slow") => {
+  const fallbackToOfflineQueue = async (audioBlob: Blob, reason: "offline" | "slow") => {
     if (!user) return;
     try {
-      await queueVoiceNoteOffline(webmBlob, user.id, leadClientId);
+      await queueVoiceNoteOffline(audioBlob, user.id, leadClientId, noteIdRef.current);
       toast(
         reason === "slow"
           ? "Slow connection — voice note saved on device, will upload when stable."
@@ -153,26 +168,26 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
     }
   };
 
-  const processRecording = async (webmBlob: Blob) => {
+  const processRecording = async (audioBlob: Blob) => {
     if (!user) return;
     setTranscribing(true);
 
     try {
       if (!navigator.onLine) {
-        await fallbackToOfflineQueue(webmBlob, "offline");
+        await fallbackToOfflineQueue(audioBlob, "offline");
         return;
       }
 
       // Upload with 20s timeout
-      const fileName = `${user.id}/${leadClientId}.webm`;
+      const fileName = voiceNotePath(user.id, leadClientId, noteIdRef.current, audioBlob);
       const uploadController = new AbortController();
       let uploadErr: any = null;
       try {
         const uploadPromise = supabase.storage
           .from("voice-notes")
-          .upload(fileName, webmBlob, { contentType: "audio/webm", upsert: true });
+          .upload(fileName, audioBlob, { contentType: audioBlob.type });
         const { error } = await withTimeout(uploadPromise, TIMEOUT_MS, uploadController);
-        uploadErr = error;
+        uploadErr = wasAlreadyUploaded(error) ? null : error;
       } catch (e: any) {
         uploadErr = e;
       }
@@ -185,7 +200,7 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
           uploadErr instanceof TypeError ||
           (uploadErr.message || "").toLowerCase().includes("fetch")
         ) {
-          await fallbackToOfflineQueue(webmBlob, navigator.onLine ? "slow" : "offline");
+          await fallbackToOfflineQueue(audioBlob, navigator.onLine ? "slow" : "offline");
           return;
         }
         throw uploadErr;
@@ -196,19 +211,23 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
         .createSignedUrl(fileName, 60 * 60 * 24 * 365);
       const voiceNoteUrl = urlData?.signedUrl || fileName;
 
-      const audioBase64 = await blobToBase64Async(webmBlob);
+      const audioBase64 = await blobToBase64Async(audioBlob);
 
       // Transcribe with 20s timeout
       const transcribeController = new AbortController();
       const response = await withTimeout(
-        callFunction("transcribe-voice", { audioBase64, format: "webm" }, { signal: transcribeController.signal }),
+        callFunction("transcribe-voice", { audioBase64, format: audioFormat(audioBlob) }, { signal: transcribeController.signal }),
         TIMEOUT_MS,
         transcribeController
       );
 
       if (!response.ok) {
-        const err = await response.json().catch(() => ({ error: "Transcription failed" }));
-        throw new Error(err.error || "Transcription failed");
+        // The recording is already uploaded: keep it on the lead even without its text.
+        console.error("Transcription failed:", response.status);
+        onTranscribed({ transcription: "[Voice note saved, but it could not be turned into text]" }, voiceNoteUrl);
+        discardRecording();
+        toast.warning("Voice note saved, but it couldn't be turned into text. Please type the key points.");
+        return;
       }
 
       const result: TranscriptionResult = await response.json();
@@ -223,7 +242,7 @@ export function VoiceNoteRecorder({ onTranscribed, leadClientId }: VoiceNoteReco
         error instanceof TypeError ||
         !navigator.onLine;
       if (isNetwork) {
-        await fallbackToOfflineQueue(webmBlob, navigator.onLine ? "slow" : "offline");
+        await fallbackToOfflineQueue(audioBlob, navigator.onLine ? "slow" : "offline");
       } else {
         toast.error(error.message || "Failed to process voice note");
       }

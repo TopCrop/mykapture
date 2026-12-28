@@ -5,20 +5,24 @@ import { useLeads, useEvents, useProfiles, useContactSubmissions, useFollowUpBoo
 import { Users, Flame, TrendingUp, Calendar, ArrowRight, Plus, Mail, UserCheck, Search, Filter, X, Rocket, CalendarPlus, UserPlus, AlertTriangle } from "lucide-react";
 import { motion } from "framer-motion";
 import { Link } from "react-router-dom";
-import { PieChart, Pie, Cell, ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from "recharts";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { useState, useMemo } from "react";
+import { useState, useMemo, lazy, Suspense } from "react";
 import { LeadCaptureDialog } from "@/components/LeadCaptureDialog";
 import { LeadDetailDialog } from "@/components/LeadDetailDialog";
 import { useAuth } from "@/hooks/useAuth";
 import { useOrg } from "@/hooks/useOrg";
 import type { LeadClassification } from "@/types/lead";
 import type { Database } from "@/integrations/supabase/types";
+
+// The chart code is large, so it loads after the page and never holds it up.
+const noChart = { default: () => null };
+const LeadMixChart = lazy(() => import("@/components/DashboardCharts").then((m) => ({ default: m.LeadMixChart }), () => noChart as any));
+const LeadsPerRepChart = lazy(() => import("@/components/DashboardCharts").then((m) => ({ default: m.LeadsPerRepChart }), () => noChart as any));
 
 type LeadRow = Database["public"]["Tables"]["leads"]["Row"];
 
@@ -279,13 +283,9 @@ const Index = () => {
               <div className="absolute inset-0 geo-diagonal pointer-events-none" />
               <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-4 relative z-10">Lead Classification</h3>
               <div className="flex items-center gap-6 relative z-10">
-                <ResponsiveContainer width={140} height={140}>
-                  <PieChart>
-                    <Pie data={classificationData} cx="50%" cy="50%" innerRadius={42} outerRadius={65} paddingAngle={3} dataKey="value" strokeWidth={0}>
-                      {classificationData.map((entry, i) => <Cell key={i} fill={entry.color} />)}
-                    </Pie>
-                  </PieChart>
-                </ResponsiveContainer>
+                <Suspense fallback={<div className="h-[140px] w-[140px]" />}>
+                  <LeadMixChart data={classificationData} />
+                </Suspense>
                 <div className="space-y-3">
                   {classificationData.map((item) => (
                     <div key={item.name} className="flex items-center gap-2.5">
@@ -302,15 +302,9 @@ const Index = () => {
               <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 }} className="glass-card p-5 relative overflow-hidden">
                 <div className="absolute inset-0 geo-diagonal pointer-events-none" />
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-4 relative z-10">Leads per Rep</h3>
-                <ResponsiveContainer width="100%" height={140} className="relative z-10">
-                  <BarChart data={repData} barSize={28}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="hsl(228, 12%, 17%)" />
-                    <XAxis dataKey="name" tick={{ fontSize: 11, fill: "hsl(215, 12%, 55%)" }} stroke="hsl(228, 12%, 17%)" />
-                    <YAxis tick={{ fontSize: 11, fill: "hsl(215, 12%, 55%)" }} stroke="hsl(228, 12%, 17%)" />
-                    <Tooltip contentStyle={{ backgroundColor: "hsl(228, 14%, 13%)", border: "1px solid hsl(228, 12%, 17%)", borderRadius: 8, fontSize: 12, color: "hsl(210, 20%, 92%)" }} />
-                    <Bar dataKey="leads" fill="hsl(168, 80%, 48%)" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
+                <Suspense fallback={<div className="h-[140px]" />}>
+                  <LeadsPerRepChart data={repData} />
+                </Suspense>
               </motion.div>
             )}
           </div>

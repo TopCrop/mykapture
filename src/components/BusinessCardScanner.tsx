@@ -131,6 +131,19 @@ function prepareUpload(file: File | Blob): Promise<string> {
   });
 }
 
+// After this long the rep can start typing while the card is still being read.
+const OFFER_TYPING_AFTER_MS = 6_000;
+const SCAN_LIMIT_MS = 30_000;
+
+/** Adds what the card says to what the rep typed. Typed details always win. */
+export function fillEmptyFields(typed: ExtractedContact, fromCard: ExtractedContact): ExtractedContact {
+  const filled = { ...fromCard };
+  for (const [key, value] of Object.entries(typed)) {
+    if (value?.trim()) filled[key as keyof ExtractedContact] = value;
+  }
+  return filled;
+}
+
 function downloadPreview(dataUrl: string, contact?: { name?: string; company?: string } | null) {
   try {
     const raw = contact?.company || contact?.name || `${Date.now()}`;
@@ -175,6 +188,18 @@ export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpire
   const streamRef = useRef<MediaStream | null>(null);
   const qrAnimFrameRef = useRef<number | null>(null);
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const scanRef = useRef<AbortController | null>(null);
+  const typingRef = useRef(false);
+  typingRef.current = manualMode;
+
+  /** Stops the current card reading and ignores whatever it still returns. */
+  const cancelScan = () => {
+    const scan = scanRef.current;
+    scanRef.current = null;
+    scan?.abort();
+    setScanning(false);
+    setScanStatus(null);
+  };
 
   const autoSaveIfEnabled = (dataUrl: string, contact?: ExtractedContact | null) => {
     if (localStorage.getItem("kapture.autoSaveCards") !== "false") {
@@ -375,24 +400,27 @@ export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpire
       return;
     }
 
+    cancelScan();
+    const controller = new AbortController();
+    scanRef.current = controller;
+    const isCurrent = () => scanRef.current === controller;
+    const timeout = setTimeout(() => controller.abort(), SCAN_LIMIT_MS);
+    const offerTyping = setTimeout(() => {
+      if (isCurrent()) setManualMode(true);
+    }, OFFER_TYPING_AFTER_MS);
+
     setScanning(true);
     setResult(null);
-    setScanStatus("Uploading image...");
+    setScanStatus("Reading the card...");
     try {
       const base64 = dataUrl.split(",")[1];
-      console.log("Base64 length:", base64.length, "chars (~", Math.round(base64.length * 0.75 / 1024), "KB)");
-
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 30000);
-
-      setScanStatus("Reading card with AI...");
       const response = await callFunction(
         "scan-business-card",
         { imageBase64: base64 },
         { signal: controller.signal, onSignInExpired, onSignInRestored }
       );
 
-      clearTimeout(timeout);
+      if (!isCurrent()) return;
 
       if (response.status === 401) {
         // Still refused after refreshing: always keep the photo, whatever the auto-save setting.
@@ -408,14 +436,20 @@ export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpire
         throw new Error(err.error || "Scan failed");
       }
 
-      setScanStatus("Extracting contact details...");
       const data = await response.json();
-      setResult(data.contact);
+      if (!isCurrent()) return;
+      if (typingRef.current) {
+        setManualContact((typed) => fillEmptyFields(typed, data.contact));
+        toast.success("Card read. The empty details are filled in.");
+      } else {
+        setResult(data.contact);
+        toast.success("Business card scanned successfully!");
+      }
       setScanStatus(null);
-      toast.success("Business card scanned successfully!");
       // Auto-save scanned card to device (user-controllable in Profile settings)
       autoSaveIfEnabled(dataUrl, data.contact);
     } catch (error: any) {
+      if (!isCurrent()) return;
       console.error("Scanner error:", error);
       setScanStatus(null);
       const isNetworkErr = error instanceof TypeError || error.name === "TypeError";
@@ -425,10 +459,16 @@ export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpire
         autoSaveIfEnabled(dataUrl, null);
         enterManualMode("Connection too slow for AI scanning — please enter details manually.");
       } else {
-        toast.error(error.message || "Failed to scan business card");
+        autoSaveIfEnabled(dataUrl, null);
+        enterManualMode("The card couldn't be read. Please type the details from the photo.");
       }
     } finally {
-      setScanning(false);
+      clearTimeout(timeout);
+      clearTimeout(offerTyping);
+      if (isCurrent()) {
+        scanRef.current = null;
+        setScanning(false);
+      }
     }
   };
 
@@ -461,9 +501,9 @@ export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpire
 
   const handleClose = () => {
     stopCamera();
+    cancelScan();
     setPreview(null);
     setResult(null);
-    setScanning(false);
     setManualMode(false);
     setManualContact({});
     setQrMode(false);
@@ -622,12 +662,15 @@ export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpire
             </div>
           )}
 
-          {scanning && (
+          {scanning && !manualMode && (
             <div className="flex flex-col items-center gap-3 py-8">
               <div className="h-8 w-8 animate-spin rounded-full border-2 border-primary border-t-transparent" />
               <p className="text-sm text-muted-foreground animate-pulse">
                 {scanStatus ?? "Extracting contact info…"}
               </p>
+              <Button size="sm" variant="outline" onClick={() => setManualMode(true)}>
+                Type it in instead
+              </Button>
             </div>
           )}
 
@@ -646,7 +689,12 @@ export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpire
                   </>
                 ) : (
                   <>
-                    <WifiOff className="h-4 w-4 text-warning" /> Manual Entry (Offline)
+                    {scanning ? (
+                      <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                    ) : (
+                      <Check className="h-4 w-4 text-primary" />
+                    )}
+                    {scanning ? "Still reading the card. Start typing, it fills what's empty." : "Card details"}
                   </>
                 )}
               </h4>
@@ -713,7 +761,7 @@ export function BusinessCardScanner({ open, onClose, onExtracted, onSignInExpire
                 <Button size="sm" className="flex-1" onClick={handleUseContact}>
                   Use This Contact
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => { setManualMode(false); setManualContact({}); setPreview(null); setQrMode(false); setQrSource(null); }}>
+                <Button size="sm" variant="outline" onClick={() => { cancelScan(); setManualMode(false); setManualContact({}); setPreview(null); setQrMode(false); setQrSource(null); }}>
                   Cancel
                 </Button>
               </div>
